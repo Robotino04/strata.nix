@@ -21,8 +21,9 @@ and serves it over an OpenAI- and Anthropic-compatible API on localhost.
   plus ~0.9 GB for the picture reader when images are on (`vision` not `off`).
 - The small families run on small machines: `inkling` (Inkling-2-Mini, 4 GB class) and
   `q36` (Qwen3.6-35B-A3B) fit a 12 GB card with 32 GB of RAM; `hy4` (Tencent Hy4-Flash)
-  runs SQ-64 on 12 GB VRAM + 64 GB RAM. They run their own engine binaries
-  (`strata-hy4`, `strata-inkling`), which ship in the engine package.
+  runs SQ-64 on 12 GB VRAM + 64 GB RAM. `hy4`, `inkling` and `ling32` (Ling-3.2-Air) run
+  their own engine binaries (`strata-hy4`, `strata-inkling`, `strata-ling32`), which ship
+  in the engine package; `q36`, `ornith` and `qwen4` run on the `strata` binary.
 
 ## Quick start
 
@@ -66,11 +67,11 @@ That is normal. API: `http://127.0.0.1:8080/v1/chat/completions` (OpenAI) and
 | --- | --- | --- |
 | `enable` | `false` | Enable the service. |
 | `package` | `strataPkgs.strata` | The strata-serve bundle (carries the engine). |
-| `family` | `swift` | The model to run: `swift` (Swift 1.5: same accuracy, answers ~1.8x sooner), `abliterated` (Swift 1.5 uncensored, SC117), `qwen` (original), `coder` (half the experts, code-focused, ~32 GB RAM), `unsloth` (Unsloth's GGUF set, budget mode on small-RAM PCs), `gyro` (Gyro-S/Gyro-M), `nvfp4` (ready NVFP4 packs, no GGUF), `q36` (Qwen3.6-35B-A3B), `hy4` (Tencent Hy4-Flash), `inkling` (Inkling-2-Mini). `hy4` and `inkling` run their own engine binaries and read pictures through their own Vision file. |
-| `model` | `IQ2_XS` | The quant, per family: `Q2_0` / `IQ2_XS` / `IQ3_XXS` / `IQ3_S` (qwen, swift, abliterated) / `IQ1_M` (coder, the only quant its repo ships); `UD-*` for unsloth, q36 and inkling's GGUF builds; `Gyro-S` / `Gyro-M`; `NVFP4` / `NVFP4-NVIDIA` / `NVFP4-QAD`; `SQ-64/96/128` for hy4, `SQ-20/15/10` plus ten `UD-*` for inkling. A quant published by one family is refused for another at eval time. |
-| `context` | `32768` | 8192-1048576 tokens for the Flash-Next packs; q36 and inkling stop at 262144, hy4 at 131072. Past 262144 strata-prefetch adds yarn rope scaling (experimental upstream). |
-| `kv` | `null` | KV cache type (the engine's `--kv`). Null: strata-prefetch applies upstream's rule (8-bit from 8K context up, the cache streams from RAM from 64K when it fits). `fp32`/`fp16`/`fp8`/`k8v8`/`k8v4` are for inkling and q36 (q36 accepts fp32). |
-| `drafter` | `dspark` | Inkling GGUF builds only: fetch the DSpark drafter (default) or `off` (no drafting, the engine runs `--draft off`). Inkling's `SQ-*` builds carry their drafter in the file, so the option does nothing for them. |
+| `family` | `swift` | The model to run: `swift` (Swift 1.5: same accuracy, answers ~1.8x sooner), `abliterated` (Swift 1.5 uncensored, SC117), `qwen` (original), `coder` (half the experts, code-focused, ~32 GB RAM), `unsloth` (Unsloth's GGUF set, budget mode on small-RAM PCs), `gyro` (Gyro-S/Gyro-M), `nvfp4` (ready NVFP4 packs, no GGUF), `q36` (Qwen3.6-35B-A3B), `ornith` (Ornith-1.5-35B-A3B, same architecture as q36), `hy4` (Tencent Hy4-Flash: its `.strata` builds and AngelSlim's GGUF builds), `inkling` (Inkling-2-Mini), `ling32` (Ling-3.2-Air), `qwen4` (Qwen4-35B-A3B, Unsloth's GGUF). `hy4`, `inkling` and `ling32` run their own engine binaries; hy4, inkling and ling32 read pictures through their own Vision file, the GGUF families through `strata-vision`. |
+| `model` | `IQ2_XS` | The quant, per family: `Q2_0` / `IQ2_XS` / `IQ3_XXS` / `IQ3_S` (qwen, swift, abliterated) / `IQ1_M` (coder, the only quant its repo ships); `UD-*` for unsloth, q36, inkling's GGUF builds and qwen4 (`UD-Q4_K_XL`, `UD-IQ4_XS`, `UD-IQ3_XXS`, `UD-Q5_K_XL`, `UD-Q6_K_XL`, `UD-Q8_K_XL`); `Gyro-S` / `Gyro-M`; `NVFP4` / `NVFP4-NVIDIA` / `NVFP4-QAD`; `Q4_K_M` / `Q5_K_M` / `Q6_K` / `Q8_0` for ornith; `SQ-64/96/128` plus the `Q4_K_M_MTP_Q8_0` GGUF builds for hy4, `SQ-20/15/10` plus `GSQ-RCO-IQ3_S` and `UD-Q4_K_XL` for inkling, `SQ-96` for ling32. A quant published by one family is refused for another at eval time. |
+| `context` | `32768` | 8192-1048576 tokens for the Flash-Next packs and qwen4; q36, ornith, inkling and ling32 stop at 262144, hy4 at 131072 (its GGUF builds add a 16384 step). Past 262144 strata-prefetch adds yarn rope scaling (experimental upstream). |
+| `kv` | `null` | KV cache type (the engine's `--kv`). Null: strata-prefetch applies upstream's rule (8-bit from 8K context up, the cache streams from RAM from 64K when it fits). `fp32`/`fp16`/`fp8`/`fp4` are q36 and ornith's own widths; `fp16`/`fp8`/`k8v8`/`k8v4` are inkling's (CUDA only, clamped to `fp8` on HIP/Metal); `int8` and `fp16` are hy4's GGUF builds; q4_0 joins the Flash-Next packs and qwen4. |
+| `drafter` | `on` | The drafting sidecar: for inkling's GGUF builds `dflash2` (the DFlash 2 file beside the model, the default) or `off`; for hy4's GGUF builds and ling32 `on` (its own MTP drafter) or `off`. Inkling's `SQ-*` builds carry their drafter in the file, so the option does nothing for them. |
 | `host` / `port` | `127.0.0.1` / `8080` | Listen address. |
 | `apiKeyFile` | `null` | Path to a file with the API key (systemd credential). Required when `host` is not loopback. |
 | `hfTokenFile` | `null` | Hugging Face token file, only for gated repos. |
@@ -105,7 +106,7 @@ The small model on a small machine (runs its own engine, its own Vision file):
 services.strata = {
   enable = true;
   family = "inkling";
-  model = "SQ-20";        # or UD-Q4_K_XL, which takes the DSpark drafter step
+  model = "SQ-20";        # or UD-Q4_K_XL, which takes the DFlash 2 drafter step
   context = 131072;
 };
 ```
@@ -122,10 +123,11 @@ services.strata = {
   vision tower, no llama.cpp in the binary), started by the server only while it reads
   a picture (`strata-vision.override { cudaArch = "120"; }` likewise). `hy4` and `inkling`
   do not use it; their engines read their own Vision file.
-- `strata-engine` installs four binaries: `strata` (the Flash-Next packs), `strata-device`,
-  `strata-hy4` (Hy4-Flash, with its engram and session reuse) and `strata-inkling`
-  (Inkling-2-Mini, with DSpark drafting and multi-GPU layer split). The serve wrappers pick
-  the right one per family.
+- `strata-engine` installs five binaries: `strata` (the Flash-Next packs, q36, ornith and
+  the qwen4 GGUF builds), `strata-device`, `strata-hy4` (Hy4-Flash, with its engram and
+  session reuse), `strata-inkling` (Inkling-2-Mini, with DFlash 2 drafting and multi-GPU
+  layer split) and `strata-ling32` (Ling-3.2-Air). The serve wrappers pick the right one
+  per family.
 - The model weights are **not** packaged: they are downloaded at runtime into the
   service's state directory (the nix store would not survive a 70 GB model well).
 

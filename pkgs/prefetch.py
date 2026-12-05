@@ -14,7 +14,7 @@ file tables and engine arguments are upstream's, not transcriptions.  The ablite
 Steps (each skipped when already done):
   1. download the family's files (resumable, size- and SHA-256-verified, at pinned revisions)
   2. build the pack with upstream tools (iq_pack.py), when the family needs one
-  3. fetch the MTP draft layer / the DSpark drafter, when the family uses one
+  3. fetch the DFlash 2 drafter sidecar, when the family uses one
   4. with images on: the picture reader (mmproj for the GGUF families, the Vision .strata for
      Hy4-Flash and Inkling-2-Mini, which the engine reads itself)
   5. build the tokenizer (strata_tokenizer.py, or Section 0 of the .strata file)
@@ -32,6 +32,7 @@ import json
 import os
 import shutil
 import stat
+import types
 import struct
 import subprocess
 import sys
@@ -56,7 +57,7 @@ try:
 except Exception as e:                  # a broken share must say so plainly
     sys.exit(f"strata-prefetch: the packaged setup.py cannot be loaded ({e})")
 
-from strata_control import hy4_family, inkling_family, hy4_fit, inkling_fit
+from strata_control import hy4_family, hy4_gguf, hy4_flash, inkling_family, hy4_fit, inkling_fit, ling32_family, ling32_fit, qwen4_family, qwen4_fit
 
 HF_TOKEN_ENV = ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
 CONTEXTS_ALL = [8192, 32768, 65536, 131072, 204800, 262144, 393216, 524288, 786432, 1048576]
@@ -163,17 +164,38 @@ FAMILIES["gyro"] = dict(S.FAMILIES["gyro"], profile="expert-profile.bin",
 FAMILIES["nvfp4"] = dict(S.FAMILIES["nvfp4"], profile="expert-profile.bin",
                          models=models_of("nvfp4"))
 
-# The own-path q36 and the two .strata shapes with their own engine binaries.
+# The own-path q36 and ornith, and the shapes with their own engine binaries. Hy4-Flash is one
+# display family with two routes: the .strata builds run on strata-hy4, AngelSlim's GGUF builds
+# (0.1.75) run on the main strata binary (STRATA_BUILD_HY4_FLASH), split by the model's "format".
 FAMILIES["q36"] = dict(S.OWN_PATH_FAMILIES["qwen36"], models=list(S.OWN_PATH_FAMILIES["qwen36"]["models"]))
-FAMILIES["hy4"] = dict(S.HY4_FAMILIES["hy4-flash"], models=list(S.HY4_FAMILIES["hy4-flash"]["models"]))
+FAMILIES["ornith"] = dict(S.OWN_PATH_FAMILIES["ornith"], models=list(S.OWN_PATH_FAMILIES["ornith"]["models"]))
+FAMILIES["hy4"] = dict(S.HY4_FAMILIES["hy4-flash"],
+                       models=list(S.HY4_FAMILIES["hy4-flash"]["models"]) +
+                       [m for m in hy4_gguf.ORDER if m not in S.HY4_FAMILIES["hy4-flash"]["models"]])
 FAMILIES["inkling"] = dict(S.INKLING_FAMILIES["inkling-2-mini"],
                            models=list(S.INKLING_FAMILIES["inkling-2-mini"]["models"]))
+# Ling-3.2-Air (strata-ling32) and Qwen4-35B-A3B (the qwen4exp engine built into strata) come
+# straight from their family modules; the models shipped are the module's own build names.
+FAMILIES["ling32"] = {"title": ling32_family.TITLE, "name": ling32_family.FAMILY,
+                      "tag": ling32_family.TAG, "arch": ling32_family.ARCH, "vision": True,
+                      "models": [ling32_family.BUILD]}
+FAMILIES["qwen4"] = {"title": qwen4_family.TITLE, "name": qwen4_family.FAMILY,
+                     "tag": qwen4_family.TAG, "arch": qwen4_family.ARCH, "vision": True,
+                     "models": list(qwen4_family.GGUF_BUILDS)}
 
 KIND = {
     "qwen": "pack", "swift": "pack", "abliterated": "pack", "coder": "pack",
-    "unsloth": "pack", "gyro": "pack", "nvfp4": "ready", "q36": "own",
-    "hy4": "hy4", "inkling": "inkling",
+    "unsloth": "pack", "gyro": "pack", "nvfp4": "ready", "q36": "own", "ornith": "own",
+    "hy4": "hy4", "inkling": "inkling", "ling32": "ling32", "qwen4": "q4",
 }
+
+
+def kind_of(family: str, model: str) -> str:
+    """The route one model takes: Hy4-Flash splits by the model's format (the .strata builds on
+    strata-hy4, AngelSlim's GGUF builds on the main engine), every other family has one route."""
+    if family == "hy4" and hy4_gguf.canonical(model):
+        return "hy4gguf"
+    return KIND[family]
 
 # The GPU image encoder takes about 1.4 GB of VRAM; upstream puts it on cards of 24 GB or more
 # (vision_reader's GPU_MIN_VRAM_GB) and reads pictures on the CPU below.
@@ -210,22 +232,92 @@ def find_ple(family: str, gg: list) -> Path | None:
     return gg[i - 1] if i and 1 <= i <= len(gg) else None
 
 
-def engine_bin(family: str) -> str:
-    """The engine binary a family runs: strata-hy4 and strata-inkling are their own targets,
-    installed beside strata by the flake's engine package."""
+# What the new routes' build_args add for the run config (the hy4-GGUF launcher's own config
+# dict, the ling32 plan tier, the qwen4 MTP/vision pieces); main() merges it into the config.
+EXTRA_CFG: dict = {}
+
+
+def hy4gguf_args(a, folder: Path, pack: Path, data: Path, vision_on: bool, vram, extra: list,
+                 dry: bool = False) -> list:
+    """AngelSlim's Hy4-Flash GGUF on the main strata engine (built with STRATA_BUILD_HY4_FLASH,
+    one CUDA card): mirror the launcher's own path (LaunchSettings -> hy4_flash.defaults ->
+    config), so the engine arguments and the expert pool come from the launcher's rules, not a
+    copy.  A dry run has neither the files on disk nor a card to measure - defaults() reads the
+    model's MTP layout and config() reads the pack - so the plan is composed from the same
+    formula's pure parts: upstream's trunk/draft reserves for this context and KV format."""
+    from strata_cli.launch import settings as LS
+    first = folder / hy4_gguf.first_shard_name(a.model)
+    mmproj = folder / hy4_gguf.VISION_FILE
+    exe = Path(a.engine) if a.engine else Path("strata")
+    gpus = [int(g) for g in (a.gpu or "").split(",") if g.strip()] or [0]
+    kv = a.kv if a.kv in hy4_gguf.KV_CHOICES else hy4_gguf.DEFAULT_KV
+    mtp = a.mtp != "off" and a.drafter != "off"
+    if dry:
+        reserve = hy4_flash.trunk_reserve_gib(a.context, kv) \
+            + (2.0 if vision_on else 0.0) \
+            + (hy4_flash.draft_workspace_gib(a.context, kv) if mtp else 0.0)
+        pool = round(max(0.0, vram / 1024 - reserve), 2) if vram else None
+        cfg = {"exe": str(exe.parent / engine_bin("", "")), "cwd": str(SHARE),
+               "arch": "hy4-flash", "backend": "cuda", "model_name": hy4_gguf.model_key(a.model),
+               "tokenizer": str(pack / "tokenizer"),
+               "args": ["--native", str(first), "--pack", str(pack), "--context", str(a.context)]
+               + (["--expert-vram", str(pool)] if pool is not None else [])
+               + (["--vision-shard", str(mmproj)] if vision_on else [])
+               + (["--mtp", "--draft-tokens", "3"] if mtp else []),
+               "env": {"HY4_FLASH_DIRECT_CONTEXT": str(a.context),
+                       "STRATA_HY4_FLASH_KV": hy4_flash.KV_FORMATS[kv]},
+               "kv": kv, "gpu": gpus, "parallel": 1, "mtp": mtp,
+               "drafting": "mtp" if mtp else "off", "split_engine": "off"}
+        EXTRA_CFG["cfg"] = cfg
+        if pool is None:
+            say("[strata-prefetch] note: no CUDA card measured here; the launcher sizes the expert "
+                "pool (--expert-vram) from the card at start, the engine adds the mtp layout checks")
+        return list(cfg["args"]) + extra
+    s = LS.LaunchSettings(family="hy4-flash", model="Q4_K_M", model_path=str(first),
+                          pack_path=str(pack), data_dir=str(data), context=a.context,
+                          vision="on" if vision_on else "off", kv=kv, gpus=gpus,
+                          engine_path=str(exe))
+    if a.mtp == "off" or a.drafter == "off":
+        s.mtp, s.drafting = "off", "off"
+    elif a.mtp == "on":
+        s.mtp, s.drafting = "on", "mtp"
+    card = {"vendor": "nvidia", "index": gpus[0], "name": "", "driver": True,
+            "vram_gb": (vram / 1024) if vram else 0.0}
+    try:
+        hy4_flash.defaults(s, types.SimpleNamespace(usable_gpus=[card]), SHARE)
+        cfg = hy4_flash.config(s, SHARE)
+    except ValueError as e:
+        fail(str(e), "hy4-flash GGUF runs on one NVIDIA card with a strata built with "
+                     "STRATA_BUILD_HY4_FLASH=ON; both shards, the mmproj and the pack must be there")
+    cfg["model_name"] = hy4_gguf.model_key(a.model)
+    EXTRA_CFG["cfg"] = cfg
+    return list(cfg["args"]) + extra
+
+
+def engine_bin(family: str, kind: str = "") -> str:
+    """The engine binary a family runs: strata-hy4, strata-inkling and strata-ling32 are their
+    own targets, installed beside strata by the flake's engine package; Hy4-Flash's GGUF builds
+    run on the main strata binary (it carries the GGUF engine), as does qwen4."""
     if family == "hy4":
-        return hy4_family.EXE
+        return "strata" if kind == "hy4gguf" else hy4_family.EXE
     if family == "inkling":
         return inkling_family.EXE
+    if family == "ling32":
+        return ling32_family.EXE
     return "strata"
 
 
-def contexts_of(family: str) -> list:
+def contexts_of(family: str, model: str = "") -> list:
     if family == "hy4":
-        return list(hy4_family.CONTEXTS)
+        # the GGUF builds take hy4_gguf's own ladder (a 16K step the .strata ladder lacks)
+        return list(hy4_gguf.CONTEXTS) if hy4_gguf.canonical(model) else list(hy4_family.CONTEXTS)
     if family == "inkling":
         return list(inkling_family.CONTEXTS)
-    if family == "q36":
+    if family == "ling32":
+        return list(ling32_family.CONTEXTS)
+    if family == "qwen4":
+        return list(qwen4_fit.CONTEXTS)
+    if family in ("q36", "ornith"):
         return [c for c in CONTEXTS_ALL if c <= 262144]   # trained 262,144: no rope scaling on this path
     return CONTEXTS_ALL
 
@@ -235,9 +327,15 @@ def model_folder(family: str, fam: dict, model: str, data: Path) -> Path:
     models/<tag><model>, Hy4-Flash and Inkling in their family folder, the ready packs in the
     repo-named folder."""
     if family == "hy4":
-        return data / "models" / hy4_family.FAMILY
+        return data / "models" / hy4_family.FAMILY      # every build and the shared Engram/mmproj
     if family == "inkling":
         return data / "models" / inkling_family.FAMILY
+    if family == "ling32":
+        return data / "models" / ling32_family.FAMILY
+    if family == "qwen4":
+        # qwen4_folder(): the family folder, all quant names inside it (trunk40.gguf belongs to
+        # the default quant, trunk40-<quant>.gguf to the others); the pack is per quant
+        return data / "models" / qwen4_family.FAMILY
     if family == "nvfp4":
         return data / "models" / S.MODELS[model]["repo"].replace("/", "--")
     return data / "models" / (fam["tag"] + model)
@@ -252,8 +350,17 @@ def pack_dir(family: str, fam: dict, model: str, data: Path) -> Path:
 def vision_pin(family: str, fam: dict, model: str, data: Path):
     """(url, file, size, sha) for the family's picture reader, from setup's own tables. None for
     hy4 and inkling: their Vision lives inside the family's .strata files, read by the engine."""
-    if family in ("hy4", "inkling"):
+    if family in ("hy4", "inkling", "ling32"):
         return None
+    if family == "qwen4":
+        # the GGUF build reads pictures through Unsloth's mmproj with strata-vision (the bare
+        # --vision flag; the reader runs on the CPU).  GGUF_REMOTE is a per-role relpath table,
+        # so the URL comes from setup's own URL builder.
+        rel, size, sha = qwen4_family.gguf_files(model)["mmproj"]
+        return (S.qwen4_gguf_urls("mmproj", model)[0], rel.rsplit("/", 1)[-1], size, sha)
+    if family == "ornith":
+        f = fam["mmproj"]
+        return (fam["mmproj_hf"] + f, f, *fam["sha256"][f])
     f = fam.get("vision_file", fam.get("mmproj"))
     base = fam.get("vision_hf") or fam.get("mmproj_hf")
     pin = fam.get("vision_pin")
@@ -270,8 +377,10 @@ def vision_pin(family: str, fam: dict, model: str, data: Path):
     return (base + f, f, pin[0], pin[1])
 
 
-def file_plan(family: str, fam: dict, model: str, vision: bool, folder: Path, data: Path) -> list:
-    """(url, dst, what, sha, size) for every file the family needs, from upstream's own tables."""
+def file_plan(family: str, fam: dict, model: str, vision: bool, folder: Path, data: Path,
+              drafter: bool = True, mtp: bool = True) -> list:
+    """(url, dst, what, sha, size) for every file the family needs, from upstream's own tables.
+    `drafter` adds Inkling-2-Mini's DFlash 2 sidecar; the pack routes have no drafter file."""
     out = []
     if family in ("qwen", "swift", "abliterated", "coder"):
         # the layout is per repo, the way setup's own hf template says: qwen and coder publish
@@ -311,13 +420,21 @@ def file_plan(family: str, fam: dict, model: str, vision: bool, folder: Path, da
         if vision:
             url, f, size, sha = vision_pin(family, fam, model, data)
             out.append((url, data / "models" / f, f"picture reader {f}", sha, size))
-    elif family == "q36":
+    elif family in ("q36", "ornith"):
+        # the own-path GGUF families: one file per quant in the family's own repo, the mmproj
+        # beside it; q36 pins in QWEN36_FILES, ornith in its model table (fam["sha256"])
         f = fam["file"].format(q=model)
-        size, sha = S.QWEN36_FILES[f]
+        size, sha = (S.QWEN36_FILES[f] if family == "q36" else fam["sha256"][f])
         out.append((fam["hf"] + f, folder / f, f"{fam['title']} {model}", sha, size))
         if vision:
             url, f, size, sha = vision_pin(family, fam, model, data)
             out.append((url, folder / f, f"picture reader {f}", sha, size))
+    elif family == "hy4" and hy4_gguf.canonical(model):
+        # AngelSlim's GGUF builds (0.1.75): the two shards and the picture reader, from the
+        # pinned commit hy4_gguf.REVISION; hy4_gguf_fetch downloads and verifies each.
+        for name in hy4_gguf.files_of(model, vision):
+            size, sha = hy4_gguf.size_of(name), hy4_gguf.sha256_of(name)
+            out.append((hy4_gguf.url_of(name), folder / name, f"{fam['title']} {name}", sha, size))
     elif family == "hy4":
         src = hy4_family.sources()[0]
         for name in hy4_family.files_of(model, vision):
@@ -327,8 +444,31 @@ def file_plan(family: str, fam: dict, model: str, vision: bool, folder: Path, da
             if len(urls) > 1:                # big builds serve as parts; hy4_fetch joins them
                 for j, u in enumerate(urls[1:], 2):
                     out.append((u, folder / f"{name}.part-{j:02d}", f"{name} part {j}", None, 0))
+    elif family == "ling32":
+        src = ling32_family.sources()[0]
+        names = [ling32_family.MODEL_FILE] + ([ling32_family.VISION_FILE] if vision else []) \
+            + ([ling32_family.MTP_FILE] if mtp else [])
+        for name in names:
+            urls = ling32_family.urls_for(name, src)
+            size, sha = ling32_family.FILES[name]
+            out.append((urls[0], folder / name, f"{fam['title']} {name}", sha, size))
+            if len(urls) > 1:                # the model is hosted in parts; ling32_fetch joins them
+                for j, u in enumerate(urls[1:], 2):
+                    out.append((u, folder / f"{name}.part-{j:02d}", f"{name} part {j}", None, 0))
+    elif family == "qwen4":
+        # Unsloth's quant in two shards + the picture reader (setup's pinned URL builder); the
+        # drafter is BUILT at install (mtp_fetch/mtp_pack q8_0/mtp_rt), not downloaded, and the
+        # expert profile is written, not fetched.  The fetch loop calls qwen4_gguf_fetch by role.
+        files = qwen4_family.gguf_files(model)
+        for role in ("shard1", "shard2") + (("mmproj",) if vision else ()):
+            rel, size, sha = files[role]
+            out.append((S.qwen4_gguf_urls(role, model)[0], folder / rel.rsplit("/", 1)[-1],
+                        f"{fam['title']} {model} ({role})", sha, size))
     elif family == "inkling":
-        for name in inkling_family.files_of(model, vision, dspark=False):
+        # drafter=True puts upstream's DFlash 2 sidecar (dflash2.safetensors) in the plan; it is
+        # optional (a missing one means the model runs without a drafter), so the fetch step gets
+        # it through inkling_fetch_dflash2, which never aborts a run.
+        for name in inkling_family.files_of(model, vision, drafter=drafter):
             src = inkling_family.sources_for(name)[0]
             pins = inkling_family.pins_for(name)
             size, sha = pins[0] if pins else (0, None)
@@ -514,7 +654,8 @@ def vision_threads() -> int:
     return max(1, min((os.cpu_count() or 8) // 2, VISION_THREADS_CAP))
 
 
-def build_args(a, fam, kind, folder, pack, rt, ram, vram, vision_on, low_ram, mode, data: Path) -> list:
+def build_args(a, fam, kind, folder, pack, rt, ram, vram, vision_on, low_ram, mode, data: Path,
+               dry: bool = False) -> list:
     """The engine's command line, per family kind. The shapes are setup.py's: pack/ready follow
     strata_control/setup_config, q36/hy4/inkling follow install_own_path / install_hy4_flash /
     install_inkling2. A dry run never reaches the inkling drafter probe (network-free)."""
@@ -563,6 +704,52 @@ def build_args(a, fam, kind, folder, pack, rt, ram, vram, vision_on, low_ram, mo
             if mode == "gpu" and not any(x == "--vram-reserve-mib" for x in extra):
                 args += ["--vram-reserve-mib", "700"]
         return args + extra
+    if kind == "hy4gguf":
+        # AngelSlim's GGUF build on the main strata engine (built with STRATA_BUILD_HY4_FLASH):
+        # the run config comes from the launcher's own rules, so prefetch mirrors its exact path
+        # (strata_cli.launch.settings + hy4_flash.defaults/config), one CUDA card, no tuner.
+        return hy4gguf_args(a, folder, pack, data, vision_on, vram, extra, dry=dry)
+    if kind == "ling32":
+        model_file = folder / ling32_family.MODEL_FILE
+        device = {"gpu": "gpu", "cpu": "cpu"}.get(a.vision, "auto")
+        shim = type("A", (), {"tier": None, "vram_budget_gib": None, "ram_budget_gib": None,
+                              "turbo_ssd": False, "expert_skip": None, "cpu_coexec": 0,
+                              "gguf_dir": None})()
+        unified = vram is None
+        fit, adv = S.ling32_engine_args(shim, None if unified else vram / 1024, ram, unified, ctx,
+                                        vision_on, device, mtp=a.mtp != "off", backend="cuda",
+                                        card_gib=None if unified else vram / 1024)
+        args = ["--model", str(model_file)] + list(fit)
+        if vision_on:
+            args += ["--vision", str(folder / ling32_family.VISION_FILE)]
+            if device in ("gpu", "cpu"):
+                args += ["--vision-device", device]
+            args = ling32_family.with_pixel_cap(args, "", None if device == "auto" else device)
+        EXTRA_CFG[ling32_family.PLAN_TIER_KEY] = adv.get("tier")
+        return args + extra
+    if kind == "q4":
+        files = qwen4_family.gguf_files(a.model)
+        trunk = folder / qwen4_family.gguf_trunk_view(a.model)
+        shard2 = folder / files["shard2"][0].rsplit("/", 1)[-1]
+        mmproj = folder / files["mmproj"][0].rsplit("/", 1)[-1]
+        rt = folder / qwen4_family.GGUF_MTP_RT
+        unified = vram is None
+        vram_gib = None if unified else vram / 1024
+        mtp_rt = rt if a.mtp != "off" and (rt / "dense.bin").is_file() else None
+        kv, _stepped = qwen4_fit.kv_step_down(a.model, ctx, vram_gib, ram, kv=a.kv,
+                                              chosen=bool(a.kv), unified=unified,
+                                              mtp=mtp_rt is not None, vision=vision_on)
+        spec_k = qwen4_fit.mtp_spec_k(None)
+        # upstream's own shape (setup.py:12145): the drafter is NOT in the arguments, it is the
+        # config key qwen4_mtp, which serve turns into --mtp <rt> --spec K --spec-min-p 0.5 at
+        # the start (qwen4_kind.py) - so the args keep the plain GGUF_PLAIN_SPEC --spec 2.
+        args = qwen4_family.gguf_engine_args(
+            trunk, shard2, pack=pack, profile=folder / qwen4_family.GGUF_PROFILE_FILE,
+            vision=mmproj if vision_on else None, ctx=ctx, kv=kv,
+            vram_gb=vram_gib, ram_gb=ram, unified=unified, backend="cuda")
+        EXTRA_CFG["kv"] = kv
+        EXTRA_CFG["q4_mtp_rt"], EXTRA_CFG["q4_spec_k"], EXTRA_CFG["q4_mmproj"] = mtp_rt, spec_k, mmproj
+        return list(args) + extra
     if kind == "own":
         gguf = str([p[1] for p in file_plan(a.family, fam, a.model, vision_on, folder, data)
                     if p[1].suffix == ".gguf"][0])
@@ -599,15 +786,9 @@ def build_args(a, fam, kind, folder, pack, rt, ram, vram, vision_on, low_ram, mo
         args += ["--draft", "off"]
     if vision_on:
         args += ["--vision", str(folder / inkling_family.VISION_FILE)]
-    if drafter_on and inkling_family.is_gguf_build(a.model):
-        # the drafter file the engine can read (mtp.safetensors when the engine reads f32, else
-        # Unsloth's Q8_0 copy); a check never downloads either, so the flag appears only when a
-        # file is already in the data dir
-        d = folder / inkling_family.MTP_FILE
-        if not d.is_file():
-            d = folder / inkling_family.DSPARK_GGUF_FILE
-        if d.is_file():
-            args += ["--dspark", str(d)]
+    # DFlash 2 is the one drafter of every Inkling build (0.2.23 on): its sidecar sits beside
+    # the model file and the engine picks it up from there; setup passes no drafter flag, so
+    # neither do we. "off" above is what turns drafting down.
     gpus = len([g for g in (a.gpu or "").split(",") if g.strip()])
     unified = vram is None
     if gpus >= 2:
@@ -635,7 +816,10 @@ def main() -> int:
                          "Hy4-Flash and Inkling-2-Mini read pictures through their own Vision file")
     ap.add_argument("--vision-exe", help="the packaged strata-vision binary (needed for the GGUF families)")
     ap.add_argument("--kv", help="KV cache type: inkling fp16/fp8/k8v8/k8v4, q36 fp32/fp16/fp8/fp4")
-    ap.add_argument("--drafter", choices=["dspark", "off"], help="Inkling-2-Mini GGUF builds: DSpark (default) or off")
+    ap.add_argument("--drafter", choices=["dflash2", "on", "off"], default="on",
+                    help="Inkling-2-Mini builds: the DFlash 2 sidecar (default) or off")
+    ap.add_argument("--mtp", choices=["on", "off"], default="on",
+                    help="Ling-3.2-Air: the MTP sidecar beside the model (default) or off")
     ap.add_argument("--parallel", type=int, metavar="N",
                     help="several requests at once; written into the config's 'parallel' key")
     ap.add_argument("--emit-config")
@@ -654,12 +838,12 @@ def main() -> int:
     a = ap.parse_args()
 
     fam = FAMILIES[a.family]
-    kind = KIND[a.family]
+    kind = kind_of(a.family, a.model)
     if a.model not in fam["models"]:
         fail(f"{a.family} has no {a.model} model", "choose one of: " + ", ".join(fam["models"]))
-    if a.context not in contexts_of(a.family):
+    if a.context not in contexts_of(a.family, a.model):
         fail(f"{a.family} does not use context {a.context}",
-             "choose one of: " + ", ".join(str(c) for c in contexts_of(a.family)))
+             "choose one of: " + ", ".join(str(c) for c in contexts_of(a.family, a.model)))
 
     data = Path(a.data_dir)
     pack = pack_dir(a.family, fam, a.model, data)
@@ -673,7 +857,7 @@ def main() -> int:
     vision_on = a.vision != "off"
     mode = None
     vf = None
-    if vision_on and kind in ("pack", "ready", "own"):
+    if vision_on and kind in ("pack", "ready", "own", "q4"):
         mode = resolve_vision(a.vision, a.gpu)
         vf = vision_pin(a.family, fam, a.model, data)
         if vf is None:
@@ -681,9 +865,12 @@ def main() -> int:
                  'set vision = "off" (text only), or use a family that has one')
         if not a.vision_exe:
             fail("--vision needs --vision-exe (the packaged strata-vision binary)")
-    if vision_on and kind in ("hy4", "inkling"):
-        say(f"[strata-prefetch] images: on, read by the engine "
-            f"({hy4_family.VISION_FILE if kind == 'hy4' else inkling_family.VISION_FILE})")
+    if vision_on and kind in ("hy4", "inkling", "ling32"):
+        vf_file = {"hy4": hy4_family.VISION_FILE, "inkling": inkling_family.VISION_FILE,
+                   "ling32": ling32_family.VISION_FILE}[kind]
+        say(f"[strata-prefetch] images: on, read by the engine ({vf_file})")
+    if vision_on and kind == "hy4gguf":
+        say(f"[strata-prefetch] images: on, read by the engine from {hy4_gguf.VISION_FILE} (the mmproj, via --vision-shard)")
 
     token = Path(a.hf_token_file).read_text(encoding="utf-8").strip() if a.hf_token_file else None
     model_meta = S.MODELS.get(a.model, {})
@@ -697,8 +884,10 @@ def main() -> int:
         else:
             low_ram = "on" if ram < model_meta.get("ram_gb", 48) else "off"
 
-    plan = file_plan(a.family, fam, a.model, vision_on, folder, data)
-    args = build_args(a, fam, kind, folder, pack, rt, ram, vram, vision_on, low_ram, mode, data)
+    plan = file_plan(a.family, fam, a.model, vision_on, folder, data, drafter=a.drafter != "off",
+                     mtp=a.mtp != "off")
+    args = build_args(a, fam, kind, folder, pack, rt, ram, vram, vision_on, low_ram, mode, data,
+                      dry=a.dry_run)
 
     steps = []
     # (in a real run the arguments are built again below, once the files are on disk)
@@ -719,12 +908,33 @@ def main() -> int:
         steps.append(f"tokenizer: tools/strata_tokenizer.py --gguf the model file --out {pack}")
     if kind in ("hy4", "inkling"):
         steps.append(f"tokenizer: Section 0 of the model file (Python 3.14 compression.zstd) into {pack}/tokenizer")
-    if kind == "inkling" and inkling_family.is_gguf_build(a.model) and a.drafter != "off":
-        steps.append(f"DSpark drafter: {inkling_family.MTP_FILE} (engine that reads it) or "
-                     f"{inkling_family.DSPARK_GGUF_FILE} into {folder}")
+    if kind == "hy4gguf":
+        steps.append(f"pack: tools/iq_pack.py --gguf {hy4_gguf.first_shard_name(a.model)} --out {pack} "
+                     "(the dense weights, the expert index, the tokenizer; the engine reads the pack "
+                     "beside the shards, the run config follows the launcher's hy4_flash rules)")
+    if kind == "ling32":
+        steps.append(f"tokenizer: Section 0 of {ling32_family.MODEL_FILE} (tools/ling32_tokenizer.py, "
+                     f"or strata-ling32 --export-tokenizer) into {pack}/tokenizer")
+    if kind == "q4":
+        steps.append(f"prepare: tools/qwen4_split_gguf.py --gguf shard1 --out {qwen4_family.gguf_trunk_view(a.model)} "
+                     f"(the 40-block trunk view), then tools/iq_pack.py --gguf the trunk --out {pack} --compat-bf16")
+        steps.append(f"tokenizer: the pinned HF files of Qwen/Qwen4-35B-A3B (tokenizer.json, "
+                     f"tokenizer_config.json, chat_template.jinja, generation_config.json) into "
+                     f"{pack}/tokenizer-hf, then strata_tokenizer extract_hf into {pack}/tokenizer")
+        steps.append(f"profile: {qwen4_family.GGUF_PROFILE_FILE} written beside the files (uniform 40x256)")
+        if a.mtp != "off":
+            steps.append(f"MTP draft layer: built, not downloaded (mtp_fetch.py --repo Qwen/Qwen4-35B-A3B, "
+                         f"mtp_pack.py q8_0, mtp_rt.py) into {folder / qwen4_family.GGUF_MTP_RT}; a step that "
+                         "fails leaves MTP off, the model runs")
+    if kind == "inkling" and a.drafter != "off":
+        steps.append(f"drafter: DFlash 2 sidecar {inkling_family.DFLASH2_FILE} beside the model "
+                     f"in {folder} (without it the model runs with no drafter)")
+    if kind == "q4":
+        steps.append("engine: the qwen4exp engine built into the strata binary (0.1.75 and up); "
+                     "pictures run through strata-vision with the mmproj (the --vision-exe file)")
 
     if a.dry_run:
-        exe = str(Path(a.engine).parent / engine_bin(a.family)) if a.engine else engine_bin(a.family)
+        exe = str(Path(a.engine).parent / engine_bin(a.family, kind)) if a.engine else engine_bin(a.family, kind)
         say(f"[strata-prefetch] plan for {a.family}/{a.model} (context {a.context}, vision "
             + (str(mode) if mode else str(vision_on)) + f", engine {exe}, low-ram {low_ram}"
             + (f", parallel {a.parallel}" if a.parallel else "") + "):")
@@ -737,17 +947,37 @@ def main() -> int:
         say("  engine args: " + " ".join(args))
         return 0
 
+    # upstream's disk gate for the qwen4 GGUF route (setup.py:12065): the files that must land
+    # plus what the install writes beside them - the trunk view and pack (the quant's extra_gb)
+    # and, while the drafter is built, its temporary tensors.  A tight box warns, a box without
+    # room stops before a gigabyte is downloaded.
+    if kind == "q4" and not a.dry_run:
+        left = sum(sz for _, dst, _, _, sz in plan if sz and not dst.exists())
+        if not (folder / qwen4_family.gguf_trunk_view(a.model)).is_file():
+            left += qwen4_fit.gguf_quant(a.model)["extra_gb"]
+        if a.mtp != "off" and not (folder / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file():
+            left += (qwen4_fit.GGUF_MTP_FETCH_BYTES + qwen4_fit.GGUF_MTP_BYTES) / 1e9
+        free = S.free_gb(folder) if folder.exists() or folder.parent.exists() else None
+        if left and free is not None and free < left:
+            fail(f"not enough free disk space in {folder}: need ~{left:.0f} GB, {free:.0f} GB free",
+                 "point dataDir at a bigger drive")
+        if left and free is not None and free < left + 1:
+            say(f"[strata-prefetch] note: little free space in {folder}: {free:.1f} GB free for "
+                f"about {left:.1f} GB; the run goes on and should fit")
+
     # downloads: upstream's own fetchers for the families that have them (they download, verify
     # by SHA-256 and write the finish mark); the resumable downloader plus setup's verify_sha256
     # for the GGUF packs.
     for url, dst, what, sha, size in plan:
         if ".part-" in dst.name:
             continue                           # the fetcher downloads and joins parts itself
-        if kind in ("hy4", "inkling"):
+        if kind in ("hy4", "hy4gguf", "inkling", "ling32"):
             # upstream's fetcher: a file already in the folder is verified against its pin and
-            # kept; with --gguf-dir (own) a missing file is refused, not downloaded.
+            # kept; with --gguf-dir (own) a missing file is refused, not downloaded. The ling32
+            # and hy4 .strata fetchers join a part-hosted file themselves.
             shim = type("A", (), {"gguf_dir": None})()
-            fetch = S.hy4_fetch if kind == "hy4" else S.inkling_fetch
+            fetch = {"hy4": S.hy4_fetch, "hy4gguf": S.hy4_gguf_fetch, "inkling": S.inkling_fetch,
+                     "ling32": S.ling32_fetch}[kind]
             fetch(shim, dst.name, folder, own)
             continue
         if kind == "ready":
@@ -829,6 +1059,47 @@ def main() -> int:
         if not (pack / "tokenizer" / "vocab.json").exists():
             run_tool("strata_tokenizer.py", "--gguf", gguf, "--out", pack)
         ok(f"tokenizer: {pack / 'tokenizer'}")
+    elif kind == "hy4gguf":
+        # the pack the engine reads, from the first shard; iq_pack writes its tokenizer too
+        first = next(p[1] for p in plan if p[1] == folder / hy4_gguf.first_shard_name(a.model))
+        check_shard(first)
+        if hy4_flash.missing_pack(pack):
+            say("[strata-prefetch] preparing the pack from the first shard (iq_pack.py, a few minutes) ...")
+            run_tool("iq_pack.py", "--gguf", first, "--out", pack)
+            left = hy4_flash.missing_pack(pack)
+            if left:
+                fail(f"the pack is incomplete: {', '.join(left)}", "run the prefetch again")
+        ok(f"pack: {pack}")
+    elif kind == "ling32":
+        engine = Path(Path(a.engine).parent / ling32_family.EXE) if a.engine else None
+        out = S.ling32_tokenizer_dir(folder / ling32_family.MODEL_FILE, pack / "tokenizer",
+                                     engine, folder)
+        if out is None:
+            fail("the tokenizer cannot be read from the model file",
+                 "run again with the engine installed (strata-ling32 --export-tokenizer)")
+        ok(f"tokenizer: {out}")
+    elif kind == "q4":
+        shard1 = next(p[1] for p in plan if p[1].name.endswith("-00001-of-00002.gguf"))
+        check_shard(shard1)
+        trunk = folder / qwen4_family.gguf_trunk_view(a.model)
+        if not (trunk.is_file() and trunk.stat().st_size > 0):
+            say(f"[strata-prefetch] preparing the {a.model} trunk view (qwen4_split_gguf.py, a few minutes) ...")
+            run_tool("qwen4_split_gguf.py", "--gguf", shard1, "--out", trunk)
+        if not (pack / "native_experts.txt").exists() or not (pack / "tokenizer" / "vocab.json").exists():
+            say("[strata-prefetch] building the pack from the trunk (iq_pack.py --compat-bf16, a few minutes) ...")
+            run_tool("iq_pack.py", "--gguf", trunk, "--out", pack, "--compat-bf16")
+        ok(f"pack: {pack}")
+        out = S.qwen4_tokenizer_dir(trunk, pack / "tokenizer", None, folder) or (pack / "tokenizer")
+        ok(f"tokenizer: {out}")
+        profile = folder / qwen4_family.GGUF_PROFILE_FILE
+        if not profile.is_file():
+            qwen4_family.write_uniform_profile(profile)
+            ok(f"profile: {profile.name}")
+        if a.mtp != "off" and not (folder / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file():
+            # upstream's own soft chain: fetch the pinned mtp.* tensors, pack q8_0, make the runtime;
+            # any failing step warns and leaves MTP off, which is how upstream treats it
+            rt = S.qwen4_gguf_mtp_rt(folder)
+            ok(f"MTP: {rt.name}" if rt is not None else "MTP: off (the draft layer could not be built)")
     elif kind == "hy4":
         shim = type("A", (), {"gguf_dir": None})()
         engine = Path(Path(a.engine).parent / hy4_family.EXE) if a.engine else None
@@ -842,13 +1113,12 @@ def main() -> int:
         shim = type("A", (), {"gguf_dir": None})()
         engine = Path(Path(a.engine).parent / inkling_family.EXE) if a.engine else None
         model_file = folder / inkling_family.build_file(a.model)
-        if inkling_family.is_gguf_build(a.model) and a.drafter != "off":
-            # the probe reads the engine's --info line (dspark_f32_widen=1): which drafter file the
-            # installed engine can use. A check never reaches this path (dry-run stops above).
-            reads_mtp = S.inkling_engine_reads_mtp(str(engine), str(model_file))
-            got = S.inkling_fetch_drafter(shim, folder, own, reads_mtp)
-            if got is not None:
-                ok(f"drafter: DSpark ({got.name})")
+        if a.drafter != "off":
+            # DFlash 2 is every Inkling build's one drafter: upstream's fetcher is soft on purpose
+            # (no file, no drafter; the next run tries again), so it is never fatal here.
+            got = S.inkling_fetch_dflash2(shim, folder, own)
+            ok(f"drafter: DFlash 2 ({got.name})" if got is not None
+               else "drafter: none (the model runs without one)")
         out = S.inkling_tokenizer_dir(shim, model_file, folder, pack / "tokenizer", engine, own, data=data)
         if out is None:
             fail("the tokenizer cannot be built yet", "run again once the engine is present")
@@ -856,7 +1126,7 @@ def main() -> int:
 
     prepared = {"args": args, "tokenizer": str(pack / "tokenizer"),
                 "model_name": f"{fam['name']}-{a.model.lower()}", "context": a.context,
-                "low_ram": low_ram == "on", "engine": engine_bin(a.family)}
+                "low_ram": low_ram == "on", "engine": engine_bin(a.family, kind)}
     (data / f"prepared-{fam['tag'].lower()}{a.model.lower()}.json").write_text(
         json.dumps(prepared, indent=1), encoding="utf-8")
     ok(f"prepared: engine args for {a.family}/{a.model}, context {a.context}, vision "
@@ -865,10 +1135,10 @@ def main() -> int:
     if a.emit_config:
         if not a.engine:
             fail("--emit-config needs --engine")
-        exe = str(Path(a.engine).parent / engine_bin(a.family))
+        exe = str(Path(a.engine).parent / engine_bin(a.family, kind))
         if not os.path.exists(exe):
             fail(f"the engine for this family is not installed: {exe}",
-                 "the flake's engine package installs strata, strata-device, strata-hy4 and strata-inkling")
+                 "the flake's engine package installs strata, strata-device, strata-hy4, strata-inkling and strata-ling32")
         cfg = {"exe": exe, "args": args, "tokenizer": str(pack / "tokenizer"),
                "model_name": f"{fam['name']}-{a.model.lower()}",
                "log": str(data / f"engine-{fam['tag'].lower()}{a.model.lower()}.log")}
@@ -894,12 +1164,39 @@ def main() -> int:
         if a.unload_secs is not None:
             cfg["lazy_load"] = True
             cfg["idle_unload_s"] = a.unload_secs
+        if kind == "hy4gguf":
+            # the launcher's own config dict (env, the KV format, drafting, one GPU): merged
+            # over the common keys, exactly as install_hy4_flash_gguf writes it; Path values
+            # (the engine path the launcher resolved) become strings for the JSON
+            cfg.update({k: (str(v) if isinstance(v, Path) else v)
+                        for k, v in EXTRA_CFG["cfg"].items() if k != "args"})
+            cfg["arch"] = "hy4-flash"
+        if kind == "ling32":
+            cfg["backend"] = "cuda"
+            cfg["drafting"] = "off"          # serve turns the keys below into --mtp/--mtp-auto
+            if EXTRA_CFG.get(ling32_family.PLAN_TIER_KEY):
+                cfg[ling32_family.PLAN_TIER_KEY] = EXTRA_CFG[ling32_family.PLAN_TIER_KEY]
+            mtp_file = folder / ling32_family.MTP_FILE
+            if a.mtp != "off" and mtp_file.is_file():
+                cfg[ling32_family.MTP_CONFIG_KEY] = str(mtp_file)
+                cfg[ling32_family.MTP_MODE_KEY] = "auto"
+        if kind == "q4":
+            cfg["backend"] = "cuda"
+            cfg["kv"] = EXTRA_CFG.get("kv", "int8")
+            if EXTRA_CFG.get("q4_mtp_rt") is not None:
+                cfg[qwen4_family.MTP_CONFIG_KEY] = str(EXTRA_CFG["q4_mtp_rt"])
+                cfg[qwen4_family.MTP_MODE_KEY] = "auto"
+                cfg[qwen4_family.MTP_SPEC_CONFIG_KEY] = EXTRA_CFG["q4_spec_k"]
         if vf is not None:
-            mmproj = (folder / vf[1]) if a.family == "q36" else (data / "models" / vf[1])
-            gguf_first = next(p[1] for p in plan if p[1].suffix == ".gguf" and p[1].name != vf[1])
+            # q36 and qwen4 publish the reader in the model's own folder; the GGUF packs in
+            # <data>/models.  qwen4 reads pictures with strata-vision on the CPU (its engine
+            # takes the bare --vision flag; the reader is this section), like Flash-Next's rule.
+            mmproj = (folder / vf[1]) if a.family in ("q36", "qwen4") else (data / "models" / vf[1])
+            gguf_first = (folder / qwen4_family.gguf_trunk_view(a.model)) if kind == "q4" \
+                else next(p[1] for p in plan if p[1].suffix == ".gguf" and p[1].name != vf[1])
             cfg["vision"] = {"exe": a.vision_exe, "mmproj": str(mmproj), "model": str(gguf_first),
-                             "gpu": mode == "gpu", "max_tokens": VISION_MAX_TOKENS[mode]}
-            if mode == "cpu":
+                             "gpu": mode == "gpu" and kind != "q4", "max_tokens": VISION_MAX_TOKENS[mode]}
+            if mode == "cpu" or kind == "q4":
                 cfg["vision"]["threads"] = vision_threads()
         out = Path(a.emit_config)
         out.write_text(json.dumps(cfg, indent=1), encoding="utf-8")

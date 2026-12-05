@@ -21,13 +21,18 @@ let
     gyro = [ "Gyro-S" "Gyro-M" ];
     nvfp4 = [ "NVFP4" "NVFP4-NVIDIA" "NVFP4-QAD" ];
     q36 = [ "UD-Q4_K_XL" "UD-Q6_K_XL" "Q8_0" ];
-    hy4 = [ "SQ-64" "SQ-96" "SQ-128" ];
-    inkling = [ "SQ-20" "SQ-15" "SQ-10" "UD-Q8_K_XL" "UD-Q4_K_XL" "UD-Q4_K_M" "UD-IQ4_XS"
-      "UD-Q3_K_XL" "UD-IQ3_XXS" "UD-Q2_K_XL" "UD-IQ2_XXS" "UD-IQ1_M" "UD-IQ1_S" ];
+    ornith = [ "Q4_K_M" "Q5_K_M" "Q6_K" "Q8_0" ];
+    # SQ-* run on strata-hy4; the Q4_K_M_MTP_* builds are AngelSlim's GGUFs, run by strata
+    hy4 = [ "SQ-64" "SQ-96" "SQ-128" "Q4_K_M_MTP_Q8_0" "Q4_K_M_MTP_Q8_0_Prune25" ];
+    # the nine older UD-* quants are legacy: accepted when an install has them, never fetched
+    inkling = [ "SQ-20" "SQ-15" "SQ-10" "GSQ-RCO-IQ3_S" "UD-Q4_K_XL" ];
+    ling32 = [ "SQ-96" ];
+    qwen4 = [ "UD-Q4_K_XL" "UD-IQ4_XS" "UD-IQ3_XXS" "UD-Q5_K_XL" "UD-Q6_K_XL" "UD-Q8_K_XL" ];
   };
 
-  # The contexts each family uses: the Flash-Next packs keep the full 10; q36 stops at its
-  # trained 262144 (no rope scaling on that path), Hy4-Flash at 131072, Inkling-2-Mini at 262144.
+  # The contexts each family uses: the Flash-Next packs keep the full 10; q36 and ornith stop at
+  # their trained 262144 (no rope scaling on that path), Hy4-Flash at 131072 (its GGUF builds add
+  # a 16384 step), Inkling-2-Mini and Ling-3.2-Air at 262144, Qwen4-35B-A3B up to 1048576.
   familyContexts = {
     qwen = [ 8192 32768 65536 131072 204800 262144 393216 524288 786432 1048576 ];
     swift = [ 8192 32768 65536 131072 204800 262144 393216 524288 786432 1048576 ];
@@ -37,8 +42,11 @@ let
     gyro = [ 8192 32768 65536 131072 204800 262144 393216 524288 786432 1048576 ];
     nvfp4 = [ 8192 32768 65536 131072 204800 262144 393216 524288 786432 1048576 ];
     q36 = [ 8192 32768 65536 131072 204800 262144 ];
-    hy4 = [ 8192 32768 65536 131072 ];
-    inkling = [ 8192 32768 65536 131072 204800 262144 ];
+    ornith = [ 8192 32768 65536 131072 204800 262144 ];
+    hy4 = [ 8192 16384 32768 65536 131072 ];
+    inkling = [ 8192 32768 65536 131072 262144 ];
+    ling32 = [ 8192 32768 65536 131072 262144 ];
+    qwen4 = [ 8192 32768 65536 131072 262144 524288 1048576 ];
   };
 in
 {
@@ -48,7 +56,7 @@ in
     package = lib.mkPackageOption strataPkgs "strata" { };
 
     family = lib.mkOption {
-      type = lib.types.enum [ "qwen" "swift" "abliterated" "coder" "unsloth" "gyro" "nvfp4" "q36" "hy4" "inkling" ];
+      type = lib.types.enum [ "qwen" "swift" "abliterated" "coder" "unsloth" "gyro" "nvfp4" "q36" "ornith" "hy4" "inkling" "ling32" "qwen4" ];
       default = "swift";
       description = ''
         Which model: `swift` (Swift 1.5, answers ~1.8x sooner for the same accuracy),
@@ -88,21 +96,25 @@ in
       description = ''
         The KV cache type. Null (the default): strata-prefetch writes upstream's own rule (8-bit
         from 8K context up, the cache streams from RAM from 64K when it fits). fp8/k8v8/k8v4 and
-        fp16 are for inkling and q36 (q36 accepts fp32), and reach the engine as --kv.
+        fp16 are for inkling and q36 (q36 accepts fp32); int8/fp16 are Hy4-Flash GGUF's formats,
+        q4_0 joins them for qwen4. All reach the engine as --kv.
       '';
     };
 
     drafter = lib.mkOption {
-      type = lib.types.enum [ "dspark" "off" ];
-      default = "dspark";
+      type = lib.types.enum [ "dflash2" "on" "off" ];
+      default = "on";
       description = ''
-        Inkling-2-Mini GGUF builds only: the DSpark drafter (the default; the engine's file is
-        fetched when the engine can read it) or off (drafting stops; the engine runs --draft off).
+        The drafting sidecar. Inkling-2-Mini GGUF builds: dflash2 (the default; the DFlash 2 file
+        is fetched beside the model, the engine reads it from there) or off (drafting stops; the
+        engine runs --draft off). Hy4-Flash GGUF builds and Ling-3.2-Air: on (the default; its
+        own MTP drafter) or off. Inkling's SQ-* builds carry the drafter inside the model file,
+        so the option does nothing for them.
       '';
     };
 
     context = lib.mkOption {
-      type = lib.types.enum [ 8192 32768 65536 131072 204800 262144 393216 524288 786432 1048576 ];
+      type = lib.types.enum [ 8192 16384 32768 65536 131072 204800 262144 393216 524288 786432 1048576 ];
       default = 32768;
       description = ''
         Context window in tokens. From 64K on, the KV cache streams from RAM.
@@ -271,6 +283,10 @@ in
         assertion = cfg.mockEngine || (cfg.package ? passthru.engine);
         message = "services.strata: package must be the strata-serve bundle (it carries the engine under passthru.engine).";
       }
+      {
+        assertion = cfg.drafter != "dflash2" || cfg.family == "inkling";
+        message = "services.strata: drafter = \"dflash2\" is an Inkling-2-Mini drafter; hy4 and ling32 take drafter on or off.";
+      }
     ];
 
     systemd.services.strata = {
@@ -305,7 +321,7 @@ in
             --parallel ${toString cfg.parallel} \
         '' + lib.optionalString (cfg.kv != null) ''
             --kv ${cfg.kv} \
-        '' + lib.optionalString (cfg.family == "inkling") ''
+        '' + lib.optionalString (builtins.elem cfg.family [ "inkling" "hy4" "ling32" ]) ''
             --drafter ${cfg.drafter} \
         '' + lib.optionalString (cfg.unloadSec != null) ''
             --unload-secs ${toString cfg.unloadSec} \

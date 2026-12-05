@@ -52,7 +52,16 @@ in
       # the engine components the families need, in one build tree: strata-hy4 needs
       # STRATA_BUILD_HY4 turned on (it links libzstd, hence zstd above; the bundled
       # third_party/zstd-dec is the fallback), strata-inkling builds by default.
+      # STRATA_BUILD_HY4_FLASH compiles AngelSlim's Hy4-Flash GGUF engine INTO the strata
+      # binary (CUDA only, needs STRATA_NATIVE_EXPERTS; the 0.1.75 hy4 gguf route runs on it).
+      # strata-ling32 (Ling-3.2-Air) is its own gated target: STRATA_BUILD_LING32 adds the
+      # subdir, LING32_CUDA its CUDA kernels, and LING32_CUDA_ARCH overrides the arch the
+      # subdir sets for itself (keep it at the release arch).
       "-DSTRATA_BUILD_HY4=ON"
+      "-DSTRATA_BUILD_HY4_FLASH=ON"
+      "-DSTRATA_BUILD_LING32=ON"
+      "-DLING32_CUDA=ON"
+      "-DLING32_CUDA_ARCH=${cudaArch}"
       "-DCMAKE_CUDA_ARCHITECTURES=${cudaArch}"
       "-DCMAKE_CUDA_COMPILER=${cudaPackages.cuda_nvcc}/bin/nvcc"
     ];
@@ -67,13 +76,14 @@ in
     # does NOT gate the test programs: pinned_shared_test & co. are added unconditionally
     # on Linux (strata_gpu_engine.cmake) and fail to link against this build.
     # strata-q36 (Qwen3.6-35B-A3B) is built into the strata binary's own targets, not a
-    # separate one: `strata` switches to the q36 path from the file's architecture.
-    # strata-hy4 and strata-inkling are the engine binaries for their families.
+    # separate one: `strata` switches to the q36 path from the file's architecture, and so
+    # does qwen4-35b-a3b (qwen4exp, compiled in) and the Hy4-Flash GGUF engine (above).
+    # strata-hy4, strata-inkling and strata-ling32 are the engine binaries for their families.
     # Paths are absolute: the cmake env builder cd's into its build dir and stays there.
     buildPhase = ''
       runHook preBuild
       cmake --build "$NIX_BUILD_TOP/source/engine/build" \
-        --target strata strata-device strata-hy4 strata-inkling -j "$NIX_BUILD_CORES"
+        --target strata strata-device strata-hy4 strata-inkling strata-ling32 -j "$NIX_BUILD_CORES"
       runHook postBuild
     '';
 
@@ -83,8 +93,9 @@ in
       # name, and installing one over the engine breaks the service.
       cmake_dir="$NIX_BUILD_TOP/source/engine/build"
       # strata, strata-device and strata-hy4 link at the build dir's root; the inkling
-      # subdirectory's CMake links strata-inkling into src/inkling2/.
-      for path in strata strata-device strata-hy4 src/inkling2/strata-inkling; do
+      # subdirectory's CMake links strata-inkling into src/inkling2/, and the ling32
+      # subdirectory's (add_subdirectory(src/ling32 ling32)) strata-ling32 into ling32/.
+      for path in strata strata-device strata-hy4 src/inkling2/strata-inkling ling32/strata-ling32; do
         if [[ ! -f "$cmake_dir/$path" ]]; then
           echo "compiled engine binary not found: $cmake_dir/$path" >&2
           exit 1

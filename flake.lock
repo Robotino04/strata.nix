@@ -43,11 +43,11 @@
     "strata": {
       "flake": false,
       "locked": {
-        "lastModified": 1795647581,
-        "narHash": "sha256-zciAZtzil3My4mkrwWmXf2KUXNJX9JK+luM3UYkVuHs=",
+        "lastModified": 1796460077,
+        "narHash": "sha256-0X94bRnm2u/CIrDXGJoCuWJQqWCAlrHiUMyR97yHFgI=",
         "owner": "Niko1221",
         "repo": "Strata",
-        "rev": "c234774038d1c9249cb33637d27b895d47b39786",
+        "rev": "f60fcb314f0e6e58f0609fbcd1b1e83eb263e800",
         "type": "github"
       },
       "original": {
