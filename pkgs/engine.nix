@@ -10,6 +10,19 @@
   ggmlPin,
   cudaArch ? "89",
   cudaVersion ? "13",
+  # The model shape this binary is compiled for (engine/cmake/strata_geometry.cmake). The expert
+  # kernels take their widths from it, so a model must run on a compile of its own shape:
+  # qwen4-35b-a3b on q4_lite, the Flash-Next families on flash_next (the CMake default).
+  geometry ? "flash_next",
+  # Engine binaries this build compiles and installs. A shape build for one family wants the main
+  # program only: the family binaries compiled at another shape would be dead weight in $out/bin.
+  targets ? [
+    "strata"
+    "strata-device"
+    "strata-hy4"
+    "src/inkling2/strata-inkling"
+    "ling32/strata-ling32"
+  ],
 }:
 let
   # 12.9.86's cicc crashes on native_mmvq.cu; 13.2.0/13.2.1 miscompile for sm_120. 13.0.88 works.
@@ -21,8 +34,8 @@ let
     else throw "strata-engine: cudaVersion must be \"12\" (CUDA 12.9, sm_75..sm_89) or \"13\" (CUDA 13.0, sm_75..sm_120)";
 in
   cudaPackages.backendStdenv.mkDerivation {
-    pname = "strata-engine";
-    inherit version;
+    pname = "strata-engine-${geometry}";
+    inherit version geometry;
     inherit src;
     sourceRoot = "source/engine";
     strictDeps = true;
@@ -64,6 +77,9 @@ in
       "-DLING32_CUDA_ARCH=${cudaArch}"
       "-DCMAKE_CUDA_ARCHITECTURES=${cudaArch}"
       "-DCMAKE_CUDA_COMPILER=${cudaPackages.cuda_nvcc}/bin/nvcc"
+      # The shape the kernels are compiled for (engine/cmake/strata_geometry.cmake). The default
+      # is flash_next, so naming it here is what upstream's SHAPE= builds do (shape_build.sh).
+      "-DSTRATA_GEOMETRY=${geometry}"
     ];
 
     env = {
@@ -79,11 +95,12 @@ in
     # separate one: `strata` switches to the q36 path from the file's architecture, and so
     # does qwen4-35b-a3b (qwen4exp, compiled in) and the Hy4-Flash GGUF engine (above).
     # strata-hy4, strata-inkling and strata-ling32 are the engine binaries for their families.
+    # The `targets` list is what gets built and installed, so a shape build takes just "strata".
     # Paths are absolute: the cmake env builder cd's into its build dir and stays there.
     buildPhase = ''
       runHook preBuild
       cmake --build "$NIX_BUILD_TOP/source/engine/build" \
-        --target strata strata-device strata-hy4 strata-inkling strata-ling32 -j "$NIX_BUILD_CORES"
+        --target ${lib.concatStringsSep " " targets} -j "$NIX_BUILD_CORES"
       runHook postBuild
     '';
 
@@ -95,7 +112,7 @@ in
       # strata, strata-device and strata-hy4 link at the build dir's root; the inkling
       # subdirectory's CMake links strata-inkling into src/inkling2/, and the ling32
       # subdirectory's (add_subdirectory(src/ling32 ling32)) strata-ling32 into ling32/.
-      for path in strata strata-device strata-hy4 src/inkling2/strata-inkling ling32/strata-ling32; do
+      for path in ${lib.concatStringsSep " " targets}; do
         if [[ ! -f "$cmake_dir/$path" ]]; then
           echo "compiled engine binary not found: $cmake_dir/$path" >&2
           exit 1
@@ -111,6 +128,7 @@ in
         "ptx": false,
         "source": "nix",
         "vision": "none",
+        "geometry": "${geometry}",
         "ggml_pin": "${ggmlPin}"
       }
       EOF
@@ -118,11 +136,11 @@ in
     '';
 
     passthru = {
-      inherit cudaArch cudaVersion ggmlPin;
+      inherit cudaArch cudaVersion ggmlPin geometry;
     };
 
     meta = {
-      description = "Strata inference engine for Qwen3.8-Flash-Next (125B MoE) on a single NVIDIA GPU (sm_${cudaArch})";
+      description = "Strata inference engine compiled for the ${geometry} model shape, on a single NVIDIA GPU (sm_${cudaArch})";
       homepage = "https://github.com/Niko1221/Strata";
       license = lib.licenses.mit;
       platforms = [ "x86_64-linux" ];

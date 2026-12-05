@@ -7,6 +7,17 @@ let
   # engine loads it, so no strata-vision is passed to them.
   strataVisionFamilies = [ "hy4" "inkling" ];
 
+  # The engine the service runs: qwen4-35b-a3b needs the compile of its own model shape
+  # (passthru.engineQ4, the same program at -DSTRATA_GEOMETRY=q4_lite), because the CPU expert
+  # kernels take their widths from the shape they were built for and check the pack's quant pairs
+  # against them. The Flash-Next build rejects qwen4's pack (640 % 256) at the first request.
+  # The `or` on engineQ4 keeps the string below coercible, so the assertion that names the
+  # missing engine is what reports the problem, not a coercion error.
+  enginePackage =
+    if cfg.family == "qwen4"
+    then cfg.package.passthru.engineQ4 or cfg.package.passthru.engine
+    else cfg.package.passthru.engine;
+
   # The quant each family publishes, mirrored from setup.py's MODELS table and the repos' trees
   # (the same lists strata-prefetch builds from the share).  The module refuses an unpublished
   # pair at evaluation time, before the service starts downloading.
@@ -284,6 +295,11 @@ in
         message = "services.strata: package must be the strata-serve bundle (it carries the engine under passthru.engine).";
       }
       {
+        assertion =
+          cfg.mockEngine || cfg.family != "qwen4" || (cfg.package.passthru.engineQ4 or null) != null;
+        message = "services.strata: family = qwen4 runs on the q4_lite engine the bundle carries under passthru.engineQ4; with package pointing elsewhere, set package = strata (the flake's strata-serve bundle).";
+      }
+      {
         assertion = cfg.drafter != "dflash2" || cfg.family == "inkling";
         message = "services.strata: drafter = \"dflash2\" is an Inkling-2-Mini drafter; hy4 and ling32 take drafter on or off.";
       }
@@ -329,7 +345,7 @@ in
             --hf-token-file "/run/credentials/strata.service/hf-token" \
         '' + ''
             --emit-config "$state/config.json" \
-            --engine ${lib.escapeShellArg (toString cfg.package.passthru.engine)}/bin/strata \
+            --engine ${lib.escapeShellArg (toString enginePackage)}/bin/strata \
             --host ${lib.escapeShellArg cfg.host} \
         '' + lib.optionalString (cfg.apiKeyFile != null) ''
             --api-key-file "/run/credentials/strata.service/api-key" \

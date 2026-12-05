@@ -5,6 +5,7 @@
   python3,
   strataSrc,
   engine,
+  engineQ4 ? null,
   vision ? null,
   version,
   pinChecked ? true,
@@ -75,6 +76,9 @@ in
 
     passthru = {
       engine = engine;
+      # the qwen4-35b-a3b engine: the same program compiled for that model's shape (q4_lite);
+      # the module points --engine at it when family = qwen4
+      engineQ4 = engineQ4;
       vision = vision;
       inherit share py;
       prefetchFlags = { };

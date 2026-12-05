@@ -55,6 +55,7 @@
   in {
     overlays.default = final: prev: {
       strata-engine = strataPkgs.strata-engine;
+      strata-engine-q4-lite = strataPkgs.strata-engine-q4-lite;
       strata-vision = strataPkgs.strata-vision;
       strata-serve = strataPkgs.strata-serve;
       strata = strataPkgs.strata;
@@ -64,6 +65,21 @@
       strata-engine = pkgs.callPackage ./pkgs/engine.nix {
         inherit version ggmlPin;
         src = inputs.strata;
+      };
+
+      # qwen4-35b-a3b needs its own compile. The CPU expert kernels take the expert widths from
+      # the shape the binary was built for (kernels/cpu/expert.hpp: H = kCompiledGeometry.n_embd,
+      # FF = .n_ff), and expert_layout.cpp checks the pack's native_experts.txt quant pairs
+      # against them: at flash_next (n_ff 640) the pack's Q8_K down rows fail 640 % 256 and the
+      # engine dies with "native experts: expert geometry is not whole blocks". q4_lite is that
+      # model's shape (n_embd 2048, n_ff 512, 256 experts); upstream runs the qwen4 GGUF builds on
+      # it (setup.py:12027, tools/packaging/shape_build.sh with SHAPE=q4_lite). Only the main
+      # program is compiled: the family binaries belong to the flash_next build.
+      strata-engine-q4-lite = pkgs.callPackage ./pkgs/engine.nix {
+        inherit version ggmlPin;
+        src = inputs.strata;
+        geometry = "q4_lite";
+        targets = [ "strata" ];
       };
 
       # Strata's own vision tower (terminal/tools/vision): no llama.cpp source.
@@ -76,6 +92,7 @@
         inherit version pinChecked;
         strataSrc = inputs.strata;
         engine = strata-engine;
+        engineQ4 = strata-engine-q4-lite;
         vision = strata-vision;
       };
 
@@ -121,6 +138,10 @@
       };
       prefetch-vision = pkgs.callPackage ./checks/prefetch-vision.nix {
         strataPkg = strataPkgs.strata;
+      };
+      engine-shapes = pkgs.callPackage ./checks/engine-shapes.nix {
+        strataEngine = strataPkgs.strata-engine;
+        strataEngineQ4 = strataPkgs.strata-engine-q4-lite;
       };
     };
 

@@ -294,6 +294,20 @@ def hy4gguf_args(a, folder: Path, pack: Path, data: Path, vision_on: bool, vram,
     return list(cfg["args"]) + extra
 
 
+def engine_shape(exe: str):
+    """The model shape a strata binary was compiled for, from its own `--geometry` (the answer is
+    the geometry name, cmake/strata_geometry.cmake). None when the binary cannot answer: the gate
+    is skipped then, so a binary without the flag is not a reason to stop. The expert kernels take
+    their widths from it, so a pack checked against the wrong shape dies at the first request
+    ("native experts: expert geometry is not whole blocks")."""
+    try:
+        out = subprocess.run([exe, "--geometry"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    said = (out.stdout or "").strip().splitlines()
+    return said[0].strip() if out.returncode == 0 and said and said[0].strip() else None
+
+
 def engine_bin(family: str, kind: str = "") -> str:
     """The engine binary a family runs: strata-hy4, strata-inkling and strata-ling32 are their
     own targets, installed beside strata by the flake's engine package; Hy4-Flash's GGUF builds
@@ -862,6 +876,17 @@ def main() -> int:
     if a.context not in contexts_of(a.family, a.model):
         fail(f"{a.family} does not use context {a.context}",
              "choose one of: " + ", ".join(str(c) for c in contexts_of(a.family, a.model)))
+    if kind == "q4" and a.engine:
+        # qwen4's pack is written for the q4_lite shape (hidden 2048, expert ff 512), and the CPU
+        # expert kernels check its quant rows against the shape the binary was compiled for. An
+        # engine of another shape accepts the pack, loads it, and dies at the first request with
+        # "native experts: expert geometry is not whole blocks", so the shape is asked now.
+        shape = engine_shape(a.engine)
+        if shape is not None and shape != qwen4_family.SHAPE:
+            fail(f"the engine for qwen4 is compiled for the {shape} shape, not {qwen4_family.SHAPE}",
+                 "qwen4 runs on the engine of its own shape: services.strata.package = pkgs.strata "
+                 "(the bundle carries it under passthru.engineQ4, built -DSTRATA_GEOMETRY=q4_lite); "
+                 f"{a.engine} is the {shape} compile")
 
     data = Path(a.data_dir)
     pack = pack_dir(a.family, fam, a.model, data)
