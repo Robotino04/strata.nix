@@ -803,6 +803,24 @@ def build_args(a, fam, kind, folder, pack, rt, ram, vram, vision_on, low_ram, mo
     return args + extra
 
 
+def q4_disk_gb(plan: list, folder: Path, model: str, mtp: bool) -> float:
+    """GB still to write for the qwen4 GGUF route, in upstream's units (setup.py:12065): the
+    missing bytes of each planned file (a resumable .part counts toward it), plus the trunk view
+    and pack the install writes (the quant's extra_gb, already GB), plus the drafter's temporary
+    tensors and runtime while it is being built.  File pins are bytes; the install terms are GB,
+    so the bytes are converted here, once."""
+    left = 0.0
+    for _, dst, _, _, sz in plan:
+        if sz and not dst.exists():
+            part = dst.with_name(dst.name + ".part")
+            left += (sz - (part.stat().st_size if part.is_file() else 0)) / 1e9
+    if not (folder / qwen4_family.gguf_trunk_view(model)).is_file():
+        left += qwen4_fit.gguf_quant(model)["extra_gb"]
+    if mtp and not (folder / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file():
+        left += (qwen4_fit.GGUF_MTP_FETCH_BYTES + qwen4_fit.GGUF_MTP_BYTES) / 1e9
+    return left
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--family", default="swift", choices=sorted(FAMILIES))
@@ -952,11 +970,7 @@ def main() -> int:
     # and, while the drafter is built, its temporary tensors.  A tight box warns, a box without
     # room stops before a gigabyte is downloaded.
     if kind == "q4" and not a.dry_run:
-        left = sum(sz for _, dst, _, _, sz in plan if sz and not dst.exists())
-        if not (folder / qwen4_family.gguf_trunk_view(a.model)).is_file():
-            left += qwen4_fit.gguf_quant(a.model)["extra_gb"]
-        if a.mtp != "off" and not (folder / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file():
-            left += (qwen4_fit.GGUF_MTP_FETCH_BYTES + qwen4_fit.GGUF_MTP_BYTES) / 1e9
+        left = q4_disk_gb(plan, folder, a.model, a.mtp != "off")
         free = S.free_gb(folder) if folder.exists() or folder.parent.exists() else None
         if left and free is not None and free < left:
             fail(f"not enough free disk space in {folder}: need ~{left:.0f} GB, {free:.0f} GB free",
